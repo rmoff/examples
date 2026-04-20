@@ -1,0 +1,47 @@
+---
+services:
+  jobmanager:
+    build:
+      context: .
+      dockerfile: flink.Dockerfile
+    hostname: jobmanager
+    container_name: jobmanager
+    ports:
+      - "8081:8081"
+      - "8083:8083"
+    command: jobmanager
+    environment:
+    - |
+      FLINK_PROPERTIES=
+      jobmanager.rpc.address: jobmanager
+      rest.flamegraph.enabled: true
+      execution.checkpoints.dir: file:///shared/checkpoints
+      table.catalog-store.kind: file
+      table.catalog-store.file.path: /shared/catalog-store
+      workflow-scheduler.type: embedded
+      sql-gateway.endpoint.rest.address: 0.0.0.0
+      sql-gateway.endpoint.rest.port: 8083
+    volumes:
+      - $PWD/data:/data
+      - $PWD/flink-shared:/shared
+  taskmanager:
+    build:
+      context: .
+      dockerfile: flink.Dockerfile
+    depends_on:
+      - jobmanager
+    command: taskmanager
+    deploy:
+      replicas: 2
+    environment:
+    - |
+      FLINK_PROPERTIES=
+      jobmanager.rpc.address: jobmanager
+      taskmanager.numberOfTaskSlots: 4
+      execution.checkpoints.dir: file:///shared/checkpoints
+      table.catalog-store.kind: file
+      table.catalog-store.file.path: /shared/catalog-store
+      workflow-scheduler.type: embedded
+    volumes:
+      - $PWD/data:/data
+      - $PWD/flink-shared:/shared

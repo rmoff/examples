@@ -1,0 +1,239 @@
+= Flink SQL: Materialized Tables
+rmoff <https://bsky.app/profile/rmoff.net>
+:date: 2026-04-20
+
+Materialized Tables are a table type in Flink SQL where you define a query and Flink automatically keeps the results up to date. Think of them as materialized views with built-in refresh orchestration.
+
+Two refresh modes are available:
+
+* **Continuous**: a streaming job incrementally updates the table
+* **Full**: a batch job periodically overwrites the table data
+
+== Launch the environment
+
+Create directories for the shared filesystem (catalog, checkpoints, etc.):
+
+[source,bash]
+----
+mkdir -p flink-shared/{catalog-store,catalog/mydb,checkpoints,savepoints}
+----
+
+Launch the Flink cluster:
+
+[source,bash]
+----
+docker compose up --build -d
+----
+
+Wait for the cluster to be ready, then start SQL Client connected to the SQL Gateway:
+
+[source,bash]
+----
+docker compose exec -it jobmanager bash -c \
+  "./bin/sql-gateway.sh start && sleep 2 && ./bin/sql-client.sh gateway --endpoint http://localhost:8083"
+----
+
+TIP: Access the Flink Web UI at http://localhost:8081 to see running jobs.
+
+== Set up the catalog and source data
+
+Materialized tables need a catalog that supports them. The `test-filesystem` catalog works for local experimentation.
+
+[source,sql]
+----
+CREATE CATALOG mt_cat WITH (
+  'type' = 'test-filesystem',
+  'path' = '/shared/catalog',
+  'default-database' = 'mydb'
+);
+
+USE CATALOG mt_cat;
+----
+
+Create a source table and populate it with sample data:
+
+[source,sql]
+----
+CREATE TABLE orders (
+  order_id    BIGINT,
+  user_id     BIGINT,
+  user_name   STRING,
+  order_date  STRING,
+  amount      BIGINT
+) WITH (
+  'format' = 'json',
+  'source.monitor-interval' = '10s'
+);
+----
+
+[source,sql]
+----
+INSERT INTO orders VALUES
+  (1001, 1, 'alice', '2026-04-18', 1500),
+  (1002, 2, 'bob',   '2026-04-18', 2300),
+  (1003, 3, 'carol', '2026-04-18',  800),
+  (1004, 1, 'alice', '2026-04-19', 1200),
+  (1005, 2, 'bob',   '2026-04-19', 3100),
+  (1006, 3, 'carol', '2026-04-19', 1900),
+  (1007, 1, 'alice', '2026-04-20',  500),
+  (1008, 4, 'dave',  '2026-04-20', 4200);
+----
+
+Verify the data is there:
+
+[source,sql]
+----
+SELECT * FROM orders;
+----
+
+== Continuous mode
+
+Create a materialized table that aggregates daily revenue per user. Flink will run a streaming job to keep it fresh within 30 seconds.
+
+[source,sql]
+----
+CREATE MATERIALIZED TABLE daily_user_revenue
+PARTITIONED BY (order_date)
+WITH (
+  'format' = 'debezium-json',
+  'sink.rolling-policy.rollover-interval' = '10s',
+  'sink.rolling-policy.check-interval' = '10s'
+)
+FRESHNESS = INTERVAL '30' SECOND
+AS SELECT
+  user_id,
+  user_name,
+  order_date,
+  SUM(amount)  AS total_amount,
+  COUNT(*)     AS order_count
+FROM orders
+GROUP BY user_id, user_name, order_date;
+----
+
+NOTE: Check the Flink Web UI -- you should see a new streaming job running.
+
+Query the materialized table. Since the continuous mode table uses changelog format (`debezium-json`), it must be queried in streaming mode (the default). You'll see an `op` column showing the change type (`+I` = insert):
+
+[source,sql]
+----
+SELECT * FROM daily_user_revenue;
+----
+
+=== Suspend and resume
+
+Pause the refresh pipeline:
+
+[source,sql]
+----
+SET 'execution.checkpointing.savepoint-dir' = 'file:///shared/savepoints';
+
+ALTER MATERIALIZED TABLE daily_user_revenue SUSPEND;
+----
+
+NOTE: The streaming job disappears from the Web UI.
+
+The data is still queryable while suspended:
+
+[source,sql]
+----
+SELECT * FROM daily_user_revenue;
+----
+
+Resume the refresh:
+
+[source,sql]
+----
+ALTER MATERIALIZED TABLE daily_user_revenue RESUME;
+----
+
+NOTE: A new streaming job appears in the Web UI.
+
+Clean up:
+
+[source,sql]
+----
+DROP MATERIALIZED TABLE daily_user_revenue;
+----
+
+== Full mode
+
+Create a materialized table that refreshes on a schedule (batch mode). With the partition date formatter set, Flink only refreshes the latest partition each time.
+
+[source,sql]
+----
+CREATE MATERIALIZED TABLE daily_summary
+PARTITIONED BY (order_date)
+WITH (
+  'format' = 'json',
+  'partition.fields.order_date.date-formatter' = 'yyyy-MM-dd'
+)
+FRESHNESS = INTERVAL '1' MINUTE
+REFRESH_MODE = FULL
+AS SELECT
+  user_id,
+  user_name,
+  order_date,
+  SUM(amount)  AS total_amount,
+  COUNT(*)     AS order_count
+FROM orders
+GROUP BY user_id, user_name, order_date;
+----
+
+Wait a minute for the first scheduled refresh, then query. Note: the full mode refresh with a partition date formatter only refreshes the *latest* partition, so you'll initially only see today's data:
+
+[source,sql]
+----
+SET 'execution.runtime-mode' = 'batch';
+SELECT * FROM daily_summary;
+----
+
+=== Add more data and observe
+
+Insert new rows for today:
+
+[source,sql]
+----
+INSERT INTO orders VALUES
+  (1009, 1, 'alice', '2026-04-20', 600),
+  (1010, 2, 'bob',   '2026-04-20', 750);
+----
+
+Wait for the next scheduled refresh (~1 minute), then query again to see updated totals for today's partition:
+
+[source,sql]
+----
+SELECT * FROM daily_summary;
+----
+
+=== Manual refresh of a historical partition
+
+The scheduled refresh only updates the latest partition. To backfill older partitions, trigger a manual refresh:
+
+[source,sql]
+----
+ALTER MATERIALIZED TABLE daily_summary REFRESH PARTITION(order_date='2026-04-18');
+ALTER MATERIALIZED TABLE daily_summary REFRESH PARTITION(order_date='2026-04-19');
+----
+
+Now all three days of data are available:
+
+[source,sql]
+----
+SELECT * FROM daily_summary ORDER BY order_date, user_id;
+----
+
+=== Clean up
+
+[source,sql]
+----
+ALTER MATERIALIZED TABLE daily_summary SUSPEND;
+
+DROP MATERIALIZED TABLE daily_summary;
+----
+
+== Tear down
+
+[source,bash]
+----
+docker compose down
+----
