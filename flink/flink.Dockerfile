@@ -1,4 +1,4 @@
-FROM apache/flink:2.0.0-java21
+FROM apache/flink:2.2-java21
 SHELL ["/bin/bash", "-c"]
 
 # Install some useful tools
