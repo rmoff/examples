@@ -1,0 +1,509 @@
+= Flink SQL: Materialized Tables
+rmoff <https://bsky.app/profile/rmoff.net>
+:date: 2026-04-28
+
+For full blog article see https://rmoff.net/2026/04/28/materialized-tables-in-apache-flink
+
+== Launch the environment
+
+Launch the Flink cluster and Kafka broker:
+
+[source,bash]
+----
+docker compose up --build -d
+----
+
+Materialized Tables require the SQL Gateway. Start it and connect via the SQL Client:
+
+[source,bash]
+----
+docker compose exec -it jobmanager bash -c \
+    "./bin/sql-gateway.sh start && \
+    sleep 2 && \
+    ./bin/sql-client.sh gateway --endpoint http://localhost:8083"
+----
+
+TIP: Access the Flink Web UI at http://localhost:8081 to see running jobs.
+
+== Set up the catalog
+
+Materialized Tables require a catalog that supports them. The `test-filesystem` catalog works for local experimentation:
+
+[source,sql]
+----
+SET 'execution.checkpointing.savepoint-dir' = 'file:///shared/savepoints';
+
+CREATE CATALOG mt_cat WITH (
+    'type' = 'test-filesystem',
+    'path' = '/shared/catalog',
+    'default-database' = 'mydb'
+);
+
+USE CATALOG mt_cat;
+----
+
+== Create a source table
+
+Create a table reading data from Kafka:
+
+[source,sql]
+----
+CREATE TABLE simple_orders (
+  order_id INT,
+  total_gbp INT
+) WITH (
+  'connector' = 'kafka', 'topic' = 'orders', 'properties.bootstrap.servers' = 'broker:9092', 'properties.group.id' = 'flink-orders', 'scan.startup.mode' = 'earliest-offset', 'format' = 'json'
+);
+----
+
+Populate it with some data:
+
+[source,sql]
+----
+INSERT INTO simple_orders
+    VALUES  (2, 5),
+            (3, 10),
+            (4, 5),
+            (1, 5),
+            (5, 10);
+----
+
+[source,sql]
+----
+SELECT * FROM simple_orders;
+----
+
+== Observe streaming query behaviour
+
+Querying an aggregate over this table shows how Flink streaming differs from batch SQL:
+
+[source,sql]
+----
+SELECT SUM(total_gbp) FROM simple_orders;
+----
+
+[source]
+----
++----+-------------+
+| op |      EXPR$0 |
++----+-------------+
+| +I |           5 |
+| -U |           5 |
+| +U |          15 |
+| -U |          15 |
+| +U |          20 |
+| -U |          20 |
+| +U |          25 |
+| -U |          25 |
+| +U |          35 |
+█
+----
+
+Two things to notice:
+
+1. We see the _changelog_: as each record is read, the `SUM()` is restated (`+U`), with the previous value being replaced (`-U`). The final value (`35`) is what we'd expect.
+2. The query doesn't complete -- press `Ctrl-C` to stop it. The source is _unbounded_, so the query keeps running.
+
+== Create a Materialized Table
+
+Now create a Materialized Table that stores and keeps the aggregate up to date:
+
+[source,sql]
+----
+CREATE MATERIALIZED TABLE orders_total_mt (
+    PRIMARY KEY (total_gbp) NOT ENFORCED
+)
+WITH (
+  'connector' = 'upsert-kafka', 'topic' = 'orders-total-mt', 'properties.bootstrap.servers' = 'broker:9092', 'key.format' = 'json', 'value.format' = 'json'
+)
+AS SELECT COALESCE(SUM(total_gbp), 0) AS total_gbp FROM simple_orders;
+----
+
+NOTE: Check the Flink Web UI -- you should see a new streaming job running.
+
+Query it:
+
+[source,sql]
+----
+SELECT * FROM orders_total_mt;
+----
+
+== Without Materialized Tables: CREATE TABLE / INSERT and CTAS
+
+For comparison, here are the two alternative approaches to doing the same thing.
+
+=== CREATE TABLE + INSERT INTO
+
+[source,sql]
+----
+CREATE TABLE orders_total (
+    total_gbp INT,
+    PRIMARY KEY (total_gbp) NOT ENFORCED
+  ) WITH (
+    'connector' = 'upsert-kafka', 'topic' = 'orders-total', 'properties.bootstrap.servers' = 'broker:9092', 'key.format' = 'json', 'value.format' = 'json'
+  );
+----
+
+[source,sql]
+----
+INSERT INTO orders_total (SELECT SUM(total_gbp) FROM simple_orders);
+----
+
+[source]
+----
+[INFO] Submitting SQL update statement to the cluster...
+[INFO] SQL update statement has been successfully submitted to the cluster:
+Job ID: 8f666e58599217ad00feab629f8a5a9c
+----
+
+=== CREATE TABLE … AS SELECT (CTAS)
+
+[source,sql]
+----
+CREATE TABLE orders_total_ctas (
+    total_gbp INT,
+    PRIMARY KEY (total_gbp) NOT ENFORCED
+) WITH (
+    'connector' = 'upsert-kafka', 'topic' = 'orders-total-ctas', 'properties.bootstrap.servers' = 'broker:9092', 'key.format' = 'json', 'value.format' = 'json'
+) AS SELECT COALESCE(SUM(total_gbp),0) AS total_gbp FROM simple_orders;
+----
+
+=== Observe all three updating
+
+We now have three running jobs doing the same thing. Insert a new record:
+
+[source,sql]
+----
+INSERT INTO simple_orders VALUES (6, 7);
+----
+
+All three tables update. Use `table` result mode to see the current value rather than the changelog:
+
+[source,sql]
+----
+SET 'sql-client.execution.result-mode' = 'table';
+
+SELECT * FROM orders_total_mt;
+SELECT * FROM orders_total;
+SELECT * FROM orders_total_ctas;
+----
+
+All three should show `42`.
+
+== Schema evolution
+
+What if we want to add a new column -- say, a count of orders alongside the total?
+
+=== With CREATE TABLE / INSERT (CT/I)
+
+[source,sql]
+----
+ALTER TABLE orders_total ADD order_ct INT;
+----
+
+The existing `INSERT` is still running but only populates `total_gbp`, so `order_ct` is `NULL`. Stop the job:
+
+[source,sql]
+----
+SHOW JOBS;
+----
+
+[source,sql]
+----
+STOP JOB '<job_id_for_orders_total>';
+----
+
+Try to run a new `INSERT` with both columns:
+
+[source,sql]
+----
+INSERT INTO orders_total (SELECT SUM(total_gbp),COUNT(*) FROM simple_orders);
+----
+
+[source]
+----
+[ERROR] Could not execute SQL statement. Reason:
+org.apache.flink.table.api.ValidationException: Column types of query result and sink for 'mt_cat.mydb.orders_total' do not match.
+Cause: Incompatible types for sink column 'order_ct' at position 1.
+
+Query schema: [EXPR$0: INT, EXPR$1: BIGINT NOT NULL]
+Sink schema:  [total_gbp: INT, order_ct: INT]
+----
+
+Fix the type mismatch:
+
+[source,sql]
+----
+ALTER TABLE orders_total DROP order_ct;
+ALTER TABLE orders_total ADD order_ct BIGINT NOT NULL;
+
+INSERT INTO orders_total (SELECT SUM(total_gbp),COUNT(*) FROM simple_orders);
+----
+
+[source,sql]
+----
+SELECT * FROM orders_total;
+----
+
+[source]
+----
+[ERROR] Could not execute SQL statement. Reason:
+org.apache.flink.table.runtime.operators.sink.constraint.EnforcerException: Column 'order_ct' is NOT NULL, however, a null value is being written into it.
+----
+
+The table is backed by a Kafka topic. The topic still contains records from the original `INSERT` (one column only), and reading those back fails the `NOT NULL` constraint.
+
+=== With Materialized Tables
+
+[source,sql]
+----
+ALTER MATERIALIZED TABLE orders_total_mt
+    AS SELECT COALESCE(SUM(total_gbp), 0) AS total_gbp,
+              COUNT(*) AS order_ct
+        FROM simple_orders;
+----
+
+[source,sql]
+----
+SELECT * FROM orders_total_mt;
+----
+
+[source]
+----
+   total_gbp             order_ct
+          42                    6
+----
+
+No errors, no drama. Flink stopped the previous job and started a new one automatically:
+
+[source,sql]
+----
+SHOW JOBS;
+----
+
+== Suspend and resume
+
+Pause the Materialized Table's refresh pipeline:
+
+[source,sql]
+----
+ALTER MATERIALIZED TABLE orders_total_mt SUSPEND;
+----
+
+Add new data to the source:
+
+[source,sql]
+----
+INSERT INTO simple_orders VALUES (7, 10);
+----
+
+The source now has different totals from the Materialized Table:
+
+[source,sql]
+----
+SELECT SUM(total_gbp) AS total_gbp, COUNT(*) AS order_ct FROM simple_orders;
+
+SELECT * FROM orders_total_mt;
+----
+
+Resume the Materialized Table. Flink restores from the savepoint taken at suspend time:
+
+[source,sql]
+----
+ALTER MATERIALIZED TABLE orders_total_mt RESUME;
+----
+
+[source,sql]
+----
+SELECT * FROM orders_total_mt;
+----
+
+[source]
+----
+   total_gbp             order_ct
+          52                    7
+----
+
+== Full refresh mode (batch)
+
+The examples above use implicit `CONTINUOUS` mode (a streaming job). To use batch-style periodic refresh, use `REFRESH_MODE = FULL` with a source connector that supports bounded reads.
+
+Create a file-backed source table:
+
+[source,sql]
+----
+CREATE TABLE orders_file (
+    order_id INT,
+    total_gbp INT
+) WITH (
+    'format' = 'json'
+);
+
+INSERT INTO orders_file VALUES (1, 5), (2, 10), (3, 15);
+----
+
+[source,sql]
+----
+SELECT * FROM orders_file;
+----
+
+Create a Materialized Table in `FULL` refresh mode:
+
+[source,sql]
+----
+CREATE MATERIALIZED TABLE orders_total_mt_file_full
+WITH ( 'format' = 'json' )
+FRESHNESS = INTERVAL '5' MINUTE
+REFRESH_MODE = FULL
+AS SELECT COALESCE(SUM(total_gbp), 0) AS total_gbp FROM orders_file;
+----
+
+Unlike `CONTINUOUS` mode, `FULL` refresh is scheduler-driven. The table is empty until the first scheduled refresh runs. Rather than waiting, trigger a manual refresh:
+
+[source,sql]
+----
+ALTER MATERIALIZED TABLE orders_total_mt_file_full REFRESH;
+----
+
+[source,sql]
+----
+SET 'sql-client.execution.result-mode' = 'tableau';
+
+SELECT * FROM orders_total_mt_file_full;
+----
+
+[source]
+----
++----+-------------+
+| op |   total_gbp |
++----+-------------+
+| +I |          30 |
++----+-------------+
+Received a total of 1 row (0.19 seconds)
+----
+
+NOTE: A single row, not a changelog series -- this is the full-overwrite (`INSERT OVERWRITE`) behaviour of `FULL` refresh mode.
+
+== Partitioned Materialized Tables
+
+For date-partitioned aggregations, `FULL` refresh mode only refreshes the _current_ partition on each scheduled run -- equivalent to running `INSERT OVERWRITE … WHERE order_date = '<today>'`.
+
+Create a richer source table (file-backed for bounded reads):
+
+[source,sql]
+----
+CREATE TABLE user_orders (
+  order_id    BIGINT,
+  order_date  DATE NOT NULL,
+  user_id     BIGINT,
+  user_name   STRING,
+  amount      BIGINT
+) WITH ( 'format' = 'json' );
+----
+
+Populate with multi-day data:
+
+[source,sql]
+----
+INSERT INTO user_orders (order_id, order_date, user_id, user_name, amount)
+VALUES (1001, DATE '2026-04-18', 1, 'alice', 1500),
+       (1002, DATE '2026-04-18', 2, 'bob', 2300),
+       (1003, DATE '2026-04-18', 3, 'carol', 800),
+       (1004, DATE '2026-04-19', 1, 'alice', 1200),
+       (1005, DATE '2026-04-19', 2, 'bob', 3100),
+       (1006, DATE '2026-04-19', 3, 'carol', 1900),
+       (1007, DATE '2026-04-20', 1, 'alice', 500),
+       (1008, DATE '2026-04-20', 4, 'dave', 4200);
+----
+
+Create the partitioned Materialized Table:
+
+[source,sql]
+----
+CREATE MATERIALIZED TABLE daily_order_summary
+    PARTITIONED BY (order_date)
+WITH ('format'='json',
+      'partition.fields.order_date.date-formatter' = 'yyyy-MM-dd')
+REFRESH_MODE = FULL
+AS SELECT   CAST(order_date AS STRING) AS order_date,
+            SUM(amount)  AS total_amount,
+            COUNT(*)     AS order_count
+    FROM    user_orders
+    GROUP BY order_date;
+----
+
+Trigger an initial full load:
+
+[source,sql]
+----
+ALTER MATERIALIZED TABLE daily_order_summary REFRESH;
+----
+
+[source,sql]
+----
+SELECT * FROM daily_order_summary;
+----
+
+[source]
+----
++----+------------+--------------+-------------+
+| op | order_date | total_amount | order_count |
++----+------------+--------------+-------------+
+| +I | 2026-04-20 |         4700 |           2 |
+| +I | 2026-04-18 |         4600 |           3 |
+| +I | 2026-04-19 |         6200 |           3 |
++----+------------+--------------+-------------+
+Received a total of 3 rows
+----
+
+Data is stored on disk in partitions:
+
+[source,bash]
+----
+tree flink-shared/catalog/mydb/daily_order_summary/
+----
+
+=== Partition-specific refresh
+
+Refresh only a single partition:
+
+[source,sql]
+----
+ALTER MATERIALIZED TABLE daily_order_summary REFRESH PARTITION (order_date='2026-04-20');
+----
+
+=== Late-arriving data
+
+The scheduled refresh only processes the _current_ partition. If late data arrives for a past date, it will not appear until you manually trigger a refresh for that partition (or run a full refresh).
+
+Add late data for 2026-04-21, plus data for today:
+
+[source,sql]
+----
+INSERT INTO user_orders (order_id, order_date, user_id, user_name, amount) VALUES
+    (1011, DATE '2026-04-21', 1, 'alice', 1500),
+    (1012, DATE '2026-04-21', 2, 'bob', 2300),
+    (1021, DATE '2026-04-28', 1, 'alice', 1500),
+    (1022, DATE '2026-04-28', 2, 'bob', 2300);
+----
+
+After the next scheduled refresh, only today's partition (`2026-04-28`) is refreshed. The `2026-04-21` data is missing from the Materialized Table.
+
+To pick up all data including the late-arriving partition, trigger a full refresh:
+
+[source,sql]
+----
+ALTER MATERIALIZED TABLE daily_order_summary REFRESH;
+----
+
+[source,sql]
+----
+SELECT * FROM daily_order_summary;
+----
+
+All five date partitions are now present.
+
+[source,bash]
+----
+docker compose down
+----

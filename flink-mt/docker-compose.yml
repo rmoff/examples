@@ -1,0 +1,63 @@
+---
+services:
+  broker:
+    image: apache/kafka:4.2.0
+    platform: linux/amd64
+    container_name: broker
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://localhost:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://broker:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_NUM_PARTITIONS: 3
+
+  jobmanager:
+    build:
+      context: .
+      dockerfile: flink.Dockerfile
+    hostname: jobmanager
+    container_name: jobmanager
+    ports:
+      - "8081:8081"
+      - "8083:8083"
+    command: jobmanager
+    environment:
+    - |
+      FLINK_PROPERTIES=
+      jobmanager.rpc.address: jobmanager
+      rest.flamegraph.enabled: true
+      execution.checkpoints.dir: file:///shared/checkpoints
+      table.catalog-store.kind: file
+      table.catalog-store.file.path: /shared/catalog-store
+      workflow-scheduler.type: embedded
+      sql-gateway.endpoint.rest.address: 0.0.0.0
+      sql-gateway.endpoint.rest.port: 8083
+    volumes:
+      - $PWD/flink-shared:/shared
+  taskmanager:
+    build:
+      context: .
+      dockerfile: flink.Dockerfile
+    depends_on:
+      - jobmanager
+    command: taskmanager
+    deploy:
+      replicas: 2
+    environment:
+    - |
+      FLINK_PROPERTIES=
+      jobmanager.rpc.address: jobmanager
+      taskmanager.numberOfTaskSlots: 4
+      execution.checkpoints.dir: file:///shared/checkpoints
+      table.catalog-store.kind: file
+      table.catalog-store.file.path: /shared/catalog-store
+      workflow-scheduler.type: embedded
+    volumes:
+      - $PWD/flink-shared:/shared

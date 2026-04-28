@@ -2,7 +2,7 @@
 rmoff <https://bsky.app/profile/rmoff.net>
 :date: 2025-03-06
 
-Just a straight-up Flink 1.20 Docker Compose.
+Just a straight-up Flink 2.2 Docker Compose.
 
 Launch:
 
@@ -12,3 +12,5 @@ docker compose down && \
 docker compose up -d && \
 docker compose exec -it jobmanager bash -c "./bin/sql-client.sh"
 ----
+
+Access the Flink Web UI at http://localhost:8081
