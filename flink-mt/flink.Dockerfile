@@ -17,7 +17,9 @@ USER flink
 WORKDIR /opt/flink
 
 RUN curl -fsSL https://repo1.maven.org/maven2/org/apache/flink/flink-table-filesystem-test-utils/2.2.0/flink-table-filesystem-test-utils-2.2.0.jar \
-    -o /opt/flink/lib/flink-table-filesystem-test-utils-2.2.0.jar
+    -o /opt/flink/lib/flink-table-filesystem-test-utils-2.2.0.jar && \
+    curl -fsSL https://repo1.maven.org/maven2/org/apache/flink/flink-sql-connector-kafka/4.0.1-2.0/flink-sql-connector-kafka-4.0.1-2.0.jar \
+    -o /opt/flink/lib/flink-sql-connector-kafka-4.0.1-2.0.jar
 
 # Set the launch command
 CMD ./bin/start-cluster.sh && sleep infinity
