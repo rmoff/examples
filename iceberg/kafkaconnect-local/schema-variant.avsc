@@ -1,0 +1,18 @@
+{
+  "type": "record",
+  "namespace": "com.example",
+  "name": "EventVariant",
+  "fields": [
+    {"name": "id",   "type": "long"},
+    {"name": "user", "type": "string"},
+    {"name": "metadata", "type": {
+      "type": "record",
+      "name": "Metadata",
+      "fields": [
+        {"name": "session_id", "type": "string"},
+        {"name": "device",     "type": "string"},
+        {"name": "tags",       "type": {"type": "array", "items": "string"}}
+      ]
+    }}
+  ]
+}

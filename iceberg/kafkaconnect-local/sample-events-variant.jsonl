@@ -1,0 +1,5 @@
+{"id": 101, "user": "alice", "metadata": {"session_id": "s-aaa-001", "device": "mobile",  "tags": ["login", "premium"]}}
+{"id": 102, "user": "bob",   "metadata": {"session_id": "s-bbb-002", "device": "desktop", "tags": ["search"]}}
+{"id": 103, "user": "carol", "metadata": {"session_id": "s-ccc-003", "device": "tablet",  "tags": ["checkout", "promo", "newuser"]}}
+{"id": 104, "user": "dave",  "metadata": {"session_id": "s-ddd-004", "device": "mobile",  "tags": []}}
+{"id": 105, "user": "eve",   "metadata": {"session_id": "s-eee-005", "device": "desktop", "tags": ["logout"]}}

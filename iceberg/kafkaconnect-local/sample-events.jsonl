@@ -1,0 +1,10 @@
+{"id": 1, "user": "alice",   "action": "click",   "ts": 1715600000000}
+{"id": 2, "user": "bob",     "action": "view",    "ts": 1715600001000}
+{"id": 3, "user": "carol",   "action": "click",   "ts": 1715600002000}
+{"id": 4, "user": "dave",    "action": "scroll",  "ts": 1715600003000}
+{"id": 5, "user": "eve",     "action": "click",   "ts": 1715600004000}
+{"id": 6, "user": "frank",   "action": "view",    "ts": 1715600005000}
+{"id": 7, "user": "grace",   "action": "submit",  "ts": 1715600006000}
+{"id": 8, "user": "heidi",   "action": "click",   "ts": 1715600007000}
+{"id": 9, "user": "ivan",    "action": "view",    "ts": 1715600008000}
+{"id": 10, "user": "judy",   "action": "logout",  "ts": 1715600009000}
