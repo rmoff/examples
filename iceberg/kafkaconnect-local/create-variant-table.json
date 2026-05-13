@@ -1,0 +1,15 @@
+{
+  "name": "events_variant",
+  "schema": {
+    "type": "struct",
+    "schema-id": 0,
+    "fields": [
+      {"id": 1, "name": "id",       "type": "long",    "required": true},
+      {"id": 2, "name": "user",     "type": "string",  "required": true},
+      {"id": 3, "name": "metadata", "type": "variant", "required": false}
+    ]
+  },
+  "properties": {
+    "format-version": "3"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "type": "record",
+  "namespace": "com.example",
+  "name": "Event",
+  "fields": [
+    {"name": "id",     "type": "long"},
+    {"name": "user",   "type": "string"},
+    {"name": "action", "type": "string"},
+    {"name": "ts",     "type": {"type": "long", "logicalType": "timestamp-millis"}}
+  ]
+}
